@@ -1,0 +1,313 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// --- Auth / RBAC (supporting models; not in PRD §4.2) ---
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  passwordHash String
+  isSuperAdmin Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  organizationRoles  OrganizationMember[]
+  projectMemberships ProjectMembership[]
+  refreshTokens      RefreshToken[]
+  apiKeys            ApiKey[]
+  deviceAuthSessions DeviceAuthSession[]
+  createdProjects    Project[]            @relation("ProjectCreatedBy")
+  memoriesSubmitted  MemoryEntry[]        @relation("MemorySubmitted")
+  memoriesApproved   MemoryEntry[]        @relation("MemoryApproved")
+  approvalsReviewed  ApprovalQueueItem[]  @relation("ApprovalReviewed")
+}
+
+model Organization {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members  OrganizationMember[]
+  projects Project[]
+}
+
+enum OrgRole {
+  ADMIN
+}
+
+/// Org-level Admin (PRD 4.8): Manager across all projects in org + create projects
+model OrganizationMember {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @db.Uuid
+  organizationId String   @db.Uuid
+  role           OrgRole  @default(ADMIN)
+  createdAt      DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+}
+
+enum ProjectRole {
+  VIEWER
+  DEVELOPER
+  MANAGER
+}
+
+model ProjectMembership {
+  id        String      @id @default(uuid()) @db.Uuid
+  userId    String      @db.Uuid
+  projectId String      @db.Uuid
+  role      ProjectRole @default(VIEWER)
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, projectId])
+  @@index([projectId])
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([tokenHash])
+}
+
+enum ApiKeyType {
+  dev
+  svc
+}
+
+/// PRD §4.2 — personal / service API keys
+model ApiKey {
+  id         String     @id @default(uuid()) @db.Uuid
+  userId     String     @db.Uuid
+  keyHash    String
+  keyPrefix  String
+  keyType    ApiKeyType @default(dev)
+  label      String?
+  scopes     String[]   @default([])
+  lastUsedAt DateTime?
+  createdAt  DateTime   @default(now())
+  revokedAt  DateTime?
+  isActive   Boolean    @default(true)
+
+  user               User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deviceAuthSessions DeviceAuthSession[]
+
+  @@index([keyPrefix])
+  @@index([userId])
+}
+
+enum DeviceAuthStatus {
+  pending
+  approved
+  expired
+}
+
+/// CLI device authorization (RFC 8628-style); see docs/Agent_Onboarding_Plan.md
+model DeviceAuthSession {
+  id             String           @id @default(uuid()) @db.Uuid
+  deviceCodeHash String           @unique
+  userCode       String           @unique
+  userId         String?          @db.Uuid
+  apiKeyId       String?          @db.Uuid
+  status         DeviceAuthStatus @default(pending)
+  createdAt      DateTime         @default(now())
+  expiresAt      DateTime
+  approvedAt     DateTime?
+
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+  apiKey ApiKey? @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
+
+  @@index([expiresAt])
+  @@index([userCode])
+}
+
+// --- PRD §4.2 domain models ---
+
+model Project {
+  id             String    @id @default(uuid()) @db.Uuid
+  name           String
+  slug           String    @unique
+  description    String    @default("")
+  stack          String[]  @default([])
+  language       String    @default("")
+  framework      String    @default("")
+  codeStyle      String    @default("")
+  constraints    String    @default("")
+  organizationId String    @db.Uuid
+  createdById    String    @db.Uuid
+  createdAt      DateTime  @default(now())
+  lastCommitAt   DateTime?
+  agentVersion   String    @default("")
+  webhookSecret  String
+  /// Normalized canonical git remote URL for MCP / agent project resolution (optional)
+  gitRemoteUrl   String?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy    User         @relation("ProjectCreatedBy", fields: [createdById], references: [id])
+
+  memberships      ProjectMembership[]
+  memoryEntries    MemoryEntry[]
+  approvalItems    ApprovalQueueItem[]
+  dependenciesFrom ServiceDependency[] @relation("DepFrom")
+  dependenciesTo   ServiceDependency[] @relation("DepTo")
+
+  @@index([organizationId])
+  @@index([gitRemoteUrl])
+}
+
+enum MemoryType {
+  architecture
+  decision
+  pattern
+  gotcha
+  constraint
+  progress
+  breaking_change
+}
+
+enum MemorySource {
+  auto_git
+  manual
+  document
+  link
+}
+
+enum Priority {
+  standard
+  high
+}
+
+enum MemoryStatus {
+  pending
+  approved
+  rejected
+  superseded
+  aged_out
+}
+
+model MemoryEntry {
+  id            String                       @id @default(uuid()) @db.Uuid
+  projectId     String                       @db.Uuid
+  type          MemoryType
+  title         String
+  body          String
+  /// OpenAI text-embedding-3-small — raw SQL for similarity search
+  embedding     Unsupported("vector(1536)")?
+  source        MemorySource                 @default(auto_git)
+  sourceRef     String?
+  priority      Priority                     @default(standard)
+  status        MemoryStatus                 @default(pending)
+  submittedById String                       @db.Uuid
+  approvedById  String?                      @db.Uuid
+
+  submittedBy     User      @relation("MemorySubmitted", fields: [submittedById], references: [id])
+  approvedBy      User?     @relation("MemoryApproved", fields: [approvedById], references: [id])
+  approvedAt      DateTime?
+  rejectionReason String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  lastAccessedAt  DateTime  @default(now())
+  accessCount     Int       @default(0)
+  agingScore      Float     @default(1.0)
+  supersededById  String?   @db.Uuid
+  projectVersion  String?
+  tags            String[]  @default([])
+
+  project      Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  supersededBy MemoryEntry?  @relation("Supersession", fields: [supersededById], references: [id])
+  supersedes   MemoryEntry[] @relation("Supersession")
+
+  approvalItems ApprovalQueueItem[]
+
+  @@index([projectId])
+  @@index([status])
+  @@index([projectId, status])
+}
+
+enum DependencyType {
+  api_call
+  event
+  shared_schema
+  shared_db
+  config_dependency
+}
+
+model ServiceDependency {
+  id             String         @id @default(uuid()) @db.Uuid
+  fromProjectId  String         @db.Uuid
+  toProjectId    String         @db.Uuid
+  dependencyType DependencyType
+  contractRef    String?
+  detectedAt     DateTime       @default(now())
+  confirmedAt    DateTime?
+  isActive       Boolean        @default(true)
+  notes          String?
+
+  fromProject Project @relation("DepFrom", fields: [fromProjectId], references: [id], onDelete: Cascade)
+  toProject   Project @relation("DepTo", fields: [toProjectId], references: [id], onDelete: Cascade)
+
+  @@index([fromProjectId])
+  @@index([toProjectId])
+}
+
+enum QueuePriority {
+  standard
+  high
+  breaking_change
+}
+
+enum QueueItemStatus {
+  pending
+  approved
+  rejected
+  auto_approved
+}
+
+model ApprovalQueueItem {
+  id                 String        @id @default(uuid()) @db.Uuid
+  projectId          String        @db.Uuid
+  memoryEntryId      String        @db.Uuid
+  submittedBy        String
+  submittedAt        DateTime      @default(now())
+  priority           QueuePriority @default(standard)
+  diff               String?
+  commitMessage      String?
+  changedFiles       String[]      @default([])
+  aiGeneratedSummary String        @default("")
+  managerComment     String?
+  reviewedById       String?       @db.Uuid
+
+  reviewedBy        User?           @relation("ApprovalReviewed", fields: [reviewedById], references: [id])
+  reviewedAt        DateTime?
+  status            QueueItemStatus @default(pending)
+  mandatoryApproval Boolean         @default(false)
+
+  project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  memoryEntry MemoryEntry @relation(fields: [memoryEntryId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+  @@index([status])
+}

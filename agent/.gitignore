@@ -1,0 +1,4 @@
+# Agent-specific (repo root .gitignore covers OS, env, Go artifacts, etc.)
+/cmm
+.cmm/
+.vscode/

@@ -1,0 +1,3 @@
+# Backend-specific (repo root .gitignore covers node, dist, env, logs, coverage, etc.)
+.cursor/
+src/generated/prisma/
